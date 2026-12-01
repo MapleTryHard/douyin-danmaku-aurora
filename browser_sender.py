@@ -272,6 +272,20 @@ class BrowserSender:
         except Exception:  # noqa: BLE001
             return False
 
+    QR_STALE_JS = """(() => {
+      const t = (document.body && document.body.innerText) || '';
+      return /二维码\\s*(已)?\\s*(失效|过期)|点击刷新|刷新二维码/.test(t) ? 1 : 0;
+    })()"""
+
+    def qr_stale(self) -> bool:
+        """True when Douyin shows the '二维码已失效' state on the login modal."""
+        if self.cdp is None:
+            return False
+        try:
+            return self._value(self.QR_STALE_JS, timeout=6) == "1"
+        except Exception:  # noqa: BLE001
+            return False
+
     def navigate(self, url: str, wait_editor: float = 0.0) -> bool:
         """Navigate the page; optionally wait for the live chat editor to mount."""
         if self.cdp is None:

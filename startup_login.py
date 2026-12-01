@@ -212,6 +212,7 @@ class StartupSession:
         last_report = 0.0
         last_reload = time.time()
         last_click = 0.0
+        last_stale_reload = 0.0
         clicks_since_reload = 0
         modal_since = 0.0
         modal_logged = False
@@ -242,6 +243,24 @@ class StartupSession:
                 qr = self._qr_ready()
                 if qr:
                     modal_since = 0.0
+                # 抖音二维码 5 分钟内没扫会变成「已失效」；此时重载登录页换一张新码，
+                # 用户不用关窗口重开。45 秒冷却避免页面还没渲染完就反复刷。
+                if qr and self.browser.qr_stale() and now - last_stale_reload > 45:
+                    if self._cancelled():
+                        raise StartupError("已取消扫码")
+                    last_stale_reload = time.time()
+                    modal_since = 0.0
+                    modal_logged = False
+                    last_click = 0.0
+                    clicks_since_reload = 0
+                    self.log("[startup] 二维码已失效，正在刷新登录页")
+                    status("二维码已失效，正在换一张新码…")
+                    try:
+                        self.browser.navigate(LOGIN_HOME)
+                    except Exception as exc:  # noqa: BLE001
+                        if self._cancelled() or not self.browser.running:
+                            raise StartupError("已取消扫码")
+                        self.log(f"[startup] 刷新登录页失败：{exc}")
                 # 只处理「点了登录但浮层一直不出来」；浮层已经打开就绝不重载，
                 # 否则会把用户正在扫的二维码刷掉（二维码本身可能几十秒后才渲染）。
                 stuck = (

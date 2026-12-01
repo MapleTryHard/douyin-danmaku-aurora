@@ -93,4 +93,5 @@
 - GUI 级失败路径（注入 `startup_verify ok=False` 后接真实在播房间 `62824444622`）：`_bot_allowed=False`、`_bot=None`，即使再喂 `/new` 也不会启动机器人；采集端仍 `已连接`、心跳正常（游客态无礼物推送属预期，真实登录后带 cookie 才有）。
 - 原有功能抽查（exe 实测）：单实例守卫有效（GUI 运行中再启动一次，进程数保持 2 个、没有第二个窗口）；`--export-site --room 280446043779` 用两条合成记录（1 条 chat + 1 条 gift）跑通，生成 `site_280446043779/index.html` + `2026-12-01.html` + `assets/` + `manifest.json`，`manifest.json` 统计 `messages:2, chat:1, gift_events:1, users:2, diamonds:3`，页面里能搜到昵称与弹幕原文。测试数据已清理。
 - 强制重新登录的完整性：`_startup_flow()` 与 `_rescan()` 开头都清空 `cookie_var` 并刷新状态，避免上一轮残留的 cookie 被误用来连采集（`connect()` 取的就是 `cookie_var`）。build11 = 48,985,930 B（05:18:27），重启后 35 秒内二维码出来（`{"modal":1,"qr":1,"w":178}`）。
+- 二维码过期自动换码：抖音的码 5 分钟内没扫就会变「已失效」，以前只能关窗重开。现在 `browser_sender.qr_stale()` 按页面文案识别失效态（正则 `二维码(已)?(失效|过期)|点击刷新|刷新二维码`），`login()` 里带 45 秒冷却重载登录页换新码，日志 `[startup] 二维码已失效，正在刷新登录页`。实测：注入假失效文案 `A STALE=True / A STALE_AFTER_REMOVE=False`；把第 5 次探活强制判失效后，日志出现刷新、随后浮层重新打开并出码，`B LOG_HAS_REFRESH=True`。build12 = 48,986,117 B（05:23:10）。
 - 待用户配合：真实手机扫码 → 真实发送核验 → exe 实机走通；以及扫码后 `/new` `/update` `/查询` 在真实直播间的回归。验收步骤见同目录 `ACCEPTANCE.md`。
