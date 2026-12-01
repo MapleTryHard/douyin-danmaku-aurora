@@ -89,4 +89,6 @@
 - 冷启动提速：登录循环在 `document.readyState != complete` 时直接返回 `notready` 不点击，浮层等待从 6 秒放宽到 10 秒（慢的时候点击后要 7–9 秒才挂载，过早重点会把刚开的浮层关掉）。实测源码态 25 秒、exe 实机 17–20 秒出二维码（改前约 60 秒、且常伴随 2–3 次 `noop` 重点）。
 - 「重新扫码」修复：原来等待扫码期间该按钮直接 `return`（`_startup_thread` 还活着），码过期或页面卡住时点了没反应。改为先 `set()` 旧的 cancel event 中止本轮、再起新一轮；`_startup_worker` 接收本轮自己的 `cancel` 与 `gen`，`_handle_startup_event` 只接受当前 `gen` 的事件，旧线程晚到的 `startup_verify`/`startup_error` 不会覆盖新界面。实测：t=40s 点重新扫码 → 旧 Edge 归零 → 新端口 52732 起窗 → 再次走完 notready/浮层流程 → 关窗后 0 残留。
 - 扫码窗被手动关闭实测：用浏览器级 `Browser.close` 模拟用户关窗，25 秒内界面变红「机器人：未启用（启动登录失败）」、底部「扫码窗口已关闭，本次不启用机器人」、按钮恢复「重新扫码」，进程无残留。
-- 待用户配合：真实手机扫码 → 真实发送核验 → exe 实机走通；以及扫码后 `/new` `/update` `/查询` 在真实直播间的回归。
+- GUI 级成功路径（假登录 + 假核验，直接构造 `AuroraApp` 并注入 `startup_verify ok=True`）：界面变绿「机器人：已启用（发送核验通过）」→ 喂一条 `/new 我 阿强 1200` → `BotService` 复用核验用的 sender、`navigate` 到目标房间、发出「新建成功 兰兰正在玩我的号…」，`logs\bot_sent.jsonl` 记 `ok=true, visible=true`。
+- GUI 级失败路径（注入 `startup_verify ok=False` 后接真实在播房间 `62824444622`）：`_bot_allowed=False`、`_bot=None`，即使再喂 `/new` 也不会启动机器人；采集端仍 `已连接`、心跳正常（游客态无礼物推送属预期，真实登录后带 cookie 才有）。
+- 待用户配合：真实手机扫码 → 真实发送核验 → exe 实机走通；以及扫码后 `/new` `/update` `/查询` 在真实直播间的回归。验收步骤见同目录 `ACCEPTANCE.md`。
