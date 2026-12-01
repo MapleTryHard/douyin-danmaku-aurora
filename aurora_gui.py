@@ -1443,6 +1443,9 @@ class AuroraApp:
         cancel = threading.Event()
         self._startup_cancel = cancel
         self._bot_allowed = False
+        # 本次强制重新登录：上一轮的 cookie 不能拿来连采集
+        self.cookie_var.set("")
+        self._refresh_cookie_status()
         self._set_bot_state("机器人：正在打开扫码窗口…", GOLD)
         self.cookie_hint_var.set("正在打开扫码窗口…")
         try:
@@ -1470,6 +1473,8 @@ class AuroraApp:
         self._startup_cancel = cancel
         self._bot_allowed = False
         self._reset_bot()
+        self.cookie_var.set("")
+        self._refresh_cookie_status()
         self._set_bot_state("机器人：正在重新打开扫码窗口…", GOLD)
         try:
             self.login_btn.configure(state="disabled", text="扫码中…")
