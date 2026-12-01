@@ -411,6 +411,11 @@ class BrowserSender:
         if self.cdp is None:
             return "nocdp"
         try:
+            if self._value("document.readyState") != "complete":
+                return "notready"
+        except Exception:  # noqa: BLE001
+            return "error"
+        try:
             raw = self._value(self.LOGIN_JS)
         except Exception:  # noqa: BLE001
             return "error"
@@ -435,8 +440,9 @@ class BrowserSender:
                     },
                     timeout=8,
                 )
-            # 抖音的登录浮层是异步挂载的，实测点击后要 3–6 秒才出现。
-            deadline = time.time() + 6.0
+            # 抖音的登录浮层是异步挂载的，实测点击后要 3–6 秒才出现；
+            # 慢的时候更久，等够 10 秒再补一次 DOM click，避免过早重点把浮层关掉。
+            deadline = time.time() + 10.0
             while time.time() < deadline:
                 time.sleep(0.5)
                 if self._value(self.MODAL_MARK_JS) == "1":
