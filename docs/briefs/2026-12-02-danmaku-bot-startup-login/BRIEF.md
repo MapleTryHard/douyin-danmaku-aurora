@@ -92,4 +92,5 @@
 - GUI 级成功路径（假登录 + 假核验，直接构造 `AuroraApp` 并注入 `startup_verify ok=True`）：界面变绿「机器人：已启用（发送核验通过）」→ 喂一条 `/new 我 阿强 1200` → `BotService` 复用核验用的 sender、`navigate` 到目标房间、发出「新建成功 兰兰正在玩我的号…」，`logs\bot_sent.jsonl` 记 `ok=true, visible=true`。
 - GUI 级失败路径（注入 `startup_verify ok=False` 后接真实在播房间 `62824444622`）：`_bot_allowed=False`、`_bot=None`，即使再喂 `/new` 也不会启动机器人；采集端仍 `已连接`、心跳正常（游客态无礼物推送属预期，真实登录后带 cookie 才有）。
 - 原有功能抽查（exe 实测）：单实例守卫有效（GUI 运行中再启动一次，进程数保持 2 个、没有第二个窗口）；`--export-site --room 280446043779` 用两条合成记录（1 条 chat + 1 条 gift）跑通，生成 `site_280446043779/index.html` + `2026-12-01.html` + `assets/` + `manifest.json`，`manifest.json` 统计 `messages:2, chat:1, gift_events:1, users:2, diamonds:3`，页面里能搜到昵称与弹幕原文。测试数据已清理。
+- 强制重新登录的完整性：`_startup_flow()` 与 `_rescan()` 开头都清空 `cookie_var` 并刷新状态，避免上一轮残留的 cookie 被误用来连采集（`connect()` 取的就是 `cookie_var`）。build11 = 48,985,930 B（05:18:27），重启后 35 秒内二维码出来（`{"modal":1,"qr":1,"w":178}`）。
 - 待用户配合：真实手机扫码 → 真实发送核验 → exe 实机走通；以及扫码后 `/new` `/update` `/查询` 在真实直播间的回归。验收步骤见同目录 `ACCEPTANCE.md`。
