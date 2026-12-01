@@ -416,6 +416,7 @@ class AuroraApp:
         self.session = None
         self._startup_thread: threading.Thread | None = None
         self._startup_cancel: threading.Event | None = None
+        self._startup_gen = 0
         self._bot_allowed = False
         self._bot_manual_off = False
         self._verify_job: threading.Thread | None = None
@@ -1438,7 +1439,9 @@ class AuroraApp:
             return
         if self._startup_thread is not None and self._startup_thread.is_alive():
             return
-        self._startup_cancel = threading.Event()
+        self._startup_gen += 1
+        cancel = threading.Event()
+        self._startup_cancel = cancel
         self._bot_allowed = False
         self._set_bot_state("机器人：正在打开扫码窗口…", GOLD)
         self.cookie_hint_var.set("正在打开扫码窗口…")
@@ -1448,14 +1451,23 @@ class AuroraApp:
         except Exception:
             pass
         self._startup_thread = threading.Thread(
-            target=self._startup_worker, args=(False,), name="startup-login", daemon=True
+            target=self._startup_worker,
+            args=(False, cancel, self._startup_gen),
+            name="startup-login",
+            daemon=True,
         )
         self._startup_thread.start()
 
     def _rescan(self) -> None:
-        if self._startup_thread is not None and self._startup_thread.is_alive():
-            return
-        self._startup_cancel = threading.Event()
+        """用户点「重新扫码」：中止当前这一轮等待，换一张新码。"""
+        # 正在等扫码时按钮最容易点到，这里不能因为线程还活着就直接 return，
+        # 否则码过期或页面卡住时用户点了没反应。
+        old_cancel = self._startup_cancel
+        if old_cancel is not None:
+            old_cancel.set()
+        self._startup_gen += 1
+        cancel = threading.Event()
+        self._startup_cancel = cancel
         self._bot_allowed = False
         self._reset_bot()
         self._set_bot_state("机器人：正在重新打开扫码窗口…", GOLD)
@@ -1465,11 +1477,22 @@ class AuroraApp:
         except Exception:
             pass
         self._startup_thread = threading.Thread(
-            target=self._startup_worker, args=(True,), name="startup-login", daemon=True
+            target=self._startup_worker,
+            args=(True, cancel, self._startup_gen),
+            name="startup-login",
+            daemon=True,
         )
         self._startup_thread.start()
 
-    def _startup_worker(self, force: bool = False) -> None:
+    def _startup_worker(self, force: bool = False, cancel=None, gen: int = 0) -> None:
+        cancel = cancel or self._startup_cancel
+        if cancel is None:
+            cancel = threading.Event()
+
+        def send(event: dict) -> None:
+            event["gen"] = gen
+            self._emit(event)
+
         old = self.session
         if force and old is not None:
             try:
@@ -1479,16 +1502,16 @@ class AuroraApp:
             self.session = None
         session = StartupSession(
             app_dir(),
-            log=lambda msg: self._emit({"kind": "startup_log", "text": msg}),
-            cancel_event=self._startup_cancel,
+            log=lambda msg: send({"kind": "startup_log", "text": msg}),
+            cancel_event=cancel,
         )
         self.session = session
         try:
             session.login(
                 wait=300.0,
-                status_cb=lambda text: self._emit({"kind": "startup_status", "text": text}),
+                status_cb=lambda text: send({"kind": "startup_status", "text": text}),
             )
-            self._emit(
+            send(
                 {
                     "kind": "startup_login_done",
                     "cookie": session.cookie,
@@ -1496,19 +1519,19 @@ class AuroraApp:
                 }
             )
             result = session.verify(
-                status_cb=lambda text: self._emit({"kind": "startup_status", "text": text}),
+                status_cb=lambda text: send({"kind": "startup_status", "text": text}),
             )
             event = {"kind": "startup_verify"}
             event.update(result)
-            self._emit(event)
+            send(event)
         except StartupError as exc:
-            if self._startup_cancel.is_set():
+            if cancel.is_set():
                 return
-            self._emit({"kind": "startup_error", "text": str(exc)})
+            send({"kind": "startup_error", "text": str(exc)})
         except Exception as exc:  # noqa: BLE001
-            if self._startup_cancel.is_set():
+            if cancel.is_set():
                 return
-            self._emit({"kind": "startup_error", "text": f"启动登录异常：{exc}"})
+            send({"kind": "startup_error", "text": f"启动登录异常：{exc}"})
 
     def _reverify(self) -> None:
         session = self.session
@@ -1523,20 +1546,27 @@ class AuroraApp:
             pass
         self._set_bot_state("机器人：正在重新核验发送…", GOLD)
         self._verify_job = threading.Thread(
-            target=self._reverify_worker, name="startup-verify", daemon=True
+            target=self._reverify_worker,
+            args=(self._startup_gen,),
+            name="startup-verify",
+            daemon=True,
         )
         self._verify_job.start()
 
-    def _reverify_worker(self) -> None:
+    def _reverify_worker(self, gen: int = 0) -> None:
+        def send(event: dict) -> None:
+            event["gen"] = gen
+            self._emit(event)
+
         try:
             result = self.session.verify(
-                status_cb=lambda text: self._emit({"kind": "startup_status", "text": text}),
+                status_cb=lambda text: send({"kind": "startup_status", "text": text}),
             )
             event = {"kind": "startup_verify"}
             event.update(result)
-            self._emit(event)
+            send(event)
         except Exception as exc:  # noqa: BLE001
-            self._emit(
+            send(
                 {
                     "kind": "startup_verify",
                     "ok": False,
@@ -1549,6 +1579,9 @@ class AuroraApp:
 
     def _handle_startup_event(self, event: dict) -> None:
         kind = event.get("kind")
+        # 重新扫码会作废上一轮：旧线程晚到的事件不能覆盖界面上新一轮的状态
+        if event.get("gen") != self._startup_gen:
+            return
         if kind == "startup_log":
             try:
                 print("[startup] " + str(event.get("text") or ""), file=sys.stderr, flush=True)
