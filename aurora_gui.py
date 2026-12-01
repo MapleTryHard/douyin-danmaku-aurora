@@ -2937,6 +2937,9 @@ class AuroraApp:
                 "stopped": MUTED,
             }.get(state, MUTED)
             self._set_status(text, color)
+            if self.client is not None:
+                # 状态栏别一直停在「连接中…」：连接/等待开播/断开都同步到 hint。
+                self.hint_var.set(f"直播间 {self.client.live_id} · {text}")
             if state == "connected":
                 self.connect_btn.configure(
                     state="disabled", bg="#123128", fg=GREEN, text="已连接"
