@@ -1,0 +1,15 @@
+﻿__pycache__/
+*.pyc
+build/
+dist/
+dist_robot/
+*.exe
+login_profile/
+logs/
+site_*/
+cookie.txt
+bot_state.json
+bot_counts.json
+bot_port.txt
+bot_config.json
+*.log
