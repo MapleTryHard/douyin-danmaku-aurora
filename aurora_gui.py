@@ -1622,9 +1622,8 @@ class AuroraApp:
             self._set_status("未登录", RED)
             try:
                 self.login_btn.configure(state="normal", text="重新扫码")
-                self.reverify_btn.configure(
-                    state="normal" if self.session is not None else "disabled"
-                )
+                # 没登录成功时「重新核验」没有意义（核验会因为没有聊天框直接失败）。
+                self.reverify_btn.configure(state="disabled")
             except Exception:
                 pass
             return

@@ -214,6 +214,7 @@ class StartupSession:
         last_click = 0.0
         clicks_since_reload = 0
         modal_since = 0.0
+        modal_logged = False
         while time.time() < deadline:
             if self._cancelled():
                 raise StartupError("已取消扫码")
@@ -227,6 +228,8 @@ class StartupSession:
                 if modal:
                     if not modal_since:
                         modal_since = now
+                    if not modal_logged:
+                        modal_logged = True
                         self.log("[startup] 登录浮层已打开，等待二维码…")
                 elif now - last_click >= 6:
                     # 连续点击会把刚打开的浮层又关掉（遮罩层点击即关闭），
@@ -253,6 +256,7 @@ class StartupSession:
                     last_reload = time.time()
                     clicks_since_reload = 0
                     modal_since = 0.0
+                    modal_logged = False
                     last_click = last_reload
                     self.log("[startup] 二维码没有出现，重新加载登录页")
                     try:
@@ -278,6 +282,11 @@ class StartupSession:
                     status("扫码窗口已就绪，请用抖音 App 扫码登录…")
             time.sleep(max(0.4, poll))
         else:
+            self.log(f"[startup] 扫码等待超时（{int(wait)} 秒），关闭扫码窗口")
+            try:
+                self.browser.stop(kill=True)
+            except Exception:  # noqa: BLE001
+                pass
             raise StartupError(f"扫码等待超时（{int(wait)} 秒），本次不启用机器人")
 
         status("已检测到登录，正在读取账号信息…")
