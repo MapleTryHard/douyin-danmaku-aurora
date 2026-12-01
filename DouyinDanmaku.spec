@@ -1,9 +1,9 @@
 # -*- mode: python ; coding: utf-8 -*-
 from PyInstaller.utils.hooks import collect_all
 
-datas = [('sign.js', '.'), ('a_bogus.js', '.'), ('webmssdk.js', '.'), ('assets/ui_badges', 'assets/ui_badges'), ('assets/dy_emoji', 'assets/dy_emoji'), ('.venv/Lib/site-packages/py_mini_racer/mini_racer.dll', '.'), ('.venv/Lib/site-packages/py_mini_racer/icudtl.dat', '.'), ('.venv/Lib/site-packages/py_mini_racer/snapshot_blob.bin', '.')]
+datas = [('sign.js', '.'), ('a_bogus.js', '.'), ('webmssdk.js', '.'), ('assets/ui_badges', 'assets/ui_badges'), ('assets/dy_emoji', 'assets/dy_emoji')]
 binaries = []
-hiddenimports = ['betterproto', 'execjs', 'websocket', 'site_builder', 'site_server', 'browser_login']
+hiddenimports = ['betterproto', 'execjs', 'websocket', 'site_builder', 'site_server', 'browser_login', 'startup_login']
 tmp_ret = collect_all('py_mini_racer')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 

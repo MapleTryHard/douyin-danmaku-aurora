@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import ctypes
+import json
 import os
 from PIL import Image
 import queue
@@ -35,6 +36,11 @@ try:
     from bot_service import BotService
 except Exception:  # noqa: BLE001
     BotService = None
+try:
+    from startup_login import StartupError, StartupSession
+except Exception:  # noqa: BLE001
+    StartupError = RuntimeError
+    StartupSession = None
 
 # ---------------------------------------------------------------------------
 # Aurora Dark
@@ -406,6 +412,13 @@ class AuroraApp:
         self._site_server_dir: Path | None = None
         self.login_thread: threading.Thread | None = None
         self.login_cancel: threading.Event | None = None
+        # 启动登录 + 发送核验：核验通过才允许房管机器人工作
+        self.session = None
+        self._startup_thread: threading.Thread | None = None
+        self._startup_cancel: threading.Event | None = None
+        self._bot_allowed = False
+        self._bot_manual_off = False
+        self._verify_job: threading.Thread | None = None
 
         self._setup_style()
         self._build_bottombar()
@@ -414,7 +427,7 @@ class AuroraApp:
         self.root.after(60, self._dark_titlebar)
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.root.after(100, self.drain_events)
-        self.root.after(400, self._announce_cookie_state)
+        self.root.after(700, self._startup_flow)
         self.root.after(120_000, self._auto_export_loop)
 
     def _dark_titlebar(self):
@@ -630,7 +643,7 @@ class AuroraApp:
         login_row = tk.Frame(room, bg=CARD)
         login_row.pack(fill="x", padx=12, pady=(0, 11))
         self.login_btn = tk.Button(
-            login_row, text="登录抖音", command=self._login_douyin, bg="#261b42",
+            login_row, text="重新扫码", command=self._login_douyin, bg="#261b42",
             fg="#e2d6ff", activebackground="#33245a", activeforeground="#ffffff",
             relief="flat", bd=0, font=(FONT, 10, "bold"), padx=8, pady=5,
             cursor="hand2", highlightbackground="#4b3a7a", highlightthickness=1,
@@ -642,6 +655,25 @@ class AuroraApp:
             relief="flat", bd=0, font=(FONT, 9), padx=8, pady=5, cursor="hand2",
         )
         self.clear_login_btn.pack(side="left", padx=(5, 0))
+
+        bot_row = tk.Frame(room, bg=CARD)
+        bot_row.pack(fill="x", padx=12, pady=(0, 11))
+        self.bot_dot = tk.Canvas(bot_row, width=8, height=8, bg=CARD, highlightthickness=0)
+        self.bot_dot.pack(side="left", padx=(0, 6))
+        self._bot_dot_id = self.bot_dot.create_oval(1, 1, 7, 7, fill=MUTED, outline="")
+        self.bot_var = tk.StringVar(value="机器人：等待扫码核验")
+        self.bot_label = tk.Label(
+            bot_row, textvariable=self.bot_var, bg=CARD, fg=MUTED, font=(FONT, 9),
+            anchor="w", justify="left",
+        )
+        self.bot_label.pack(side="left", fill="x", expand=True)
+        self.reverify_btn = tk.Button(
+            bot_row, text="重新核验", command=self._reverify, bg="#1a2030",
+            fg="#8f9aae", activebackground="#242c3f", activeforeground=FG,
+            relief="flat", bd=0, font=(FONT, 9), padx=6, pady=4, cursor="hand2",
+            state="disabled",
+        )
+        self.reverify_btn.pack(side="right", padx=(6, 0))
 
         # 汇总变量（数值进弹幕区顶部那一行，卡片不再显示）
         self.summary_vars: dict[str, tk.StringVar] = {
@@ -1237,28 +1269,8 @@ class AuroraApp:
             self.cookie_status_label.configure(fg=color)
 
     def _announce_cookie_state(self):
-        cookie = self.cookie_var.get().strip()
-        path = app_dir() / "cookie.txt"
-        age = self._cookie_age_days()
-        if not cookie or not path.exists():
-            self._show_cookie_notice(
-                "当前未登录抖音。\n\n"
-                "礼物消息不会推送，礼物区、礼物总额和付费人数都会是空的；"
-                "弹幕、入场和在线人数仍然正常。\n\n"
-                "请点右侧「登录抖音」扫码，登录成功后再点「连接」。",
-                "去登录",
-            )
-        elif age is not None and age >= 7:
-            self._show_cookie_notice(
-                f"检测到本机 Cookie 已保存约 {int(age)} 天，可能已经失效。\n\n"
-                "如果礼物区一直为空，请重新登录抖音。",
-                "重新登录",
-            )
-        else:
-            days = 0 if age is None else int(age)
-            self._toast(
-                f"已加载登录 Cookie（{days} 天前保存）· 礼物消息应可用"
-            )
+        """登录已交给启动自动扫码流程，这里不再弹模态框，只刷新底部状态。"""
+        self._refresh_cookie_status()
 
     def _show_cookie_notice(self, message: str, action_text: str):
         win = tk.Toplevel(self.root)
@@ -1363,18 +1375,276 @@ class AuroraApp:
         except Exception as exc:
             messagebox.showerror("Cookie", f"保存失败：{exc}")
 
-    def _login_douyin(self):
-        if self.login_thread is not None and self.login_thread.is_alive():
+    # ------------------------------------------------------------------
+    # 启动登录 + 发送核验
+    # ------------------------------------------------------------------
+    def _emit(self, event: dict) -> None:
+        try:
+            self.events.put(event)
+        except Exception:
+            pass
+
+    def _settings_path(self) -> Path:
+        return app_dir() / "settings.json"
+
+    def _load_settings(self) -> dict:
+        try:
+            data = json.loads(self._settings_path().read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def _save_settings(self, **values) -> None:
+        data = self._load_settings()
+        data.update(values)
+        try:
+            self._settings_path().write_text(
+                json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+        except Exception:
+            pass
+
+    def _remember_room(self, raw: str) -> None:
+        raw = (raw or "").strip()
+        if not raw:
             return
-        self.login_cancel = threading.Event()
-        self.login_btn.configure(state="disabled", text="登录中…")
-        self.clear_login_btn.configure(state="disabled")
-        self.connect_btn.configure(state="disabled")
-        self.cookie_hint_var.set("正在打开 Edge 登录窗口…")
-        self.cookie_status_label.configure(fg=GOLD)
-        self.hint_var.set("请在弹出的 Edge 窗口扫码登录")
-        self.login_thread = threading.Thread(target=self._login_worker, daemon=True)
-        self.login_thread.start()
+        try:
+            live_id = parse_live_id(raw)
+        except SystemExit:
+            return
+        self._save_settings(last_room=raw, last_live_id=live_id)
+
+    def _set_bot_state(self, text: str, color: str = MUTED) -> None:
+        try:
+            self.bot_var.set(text)
+            self.bot_label.configure(fg=color)
+            self.bot_dot.itemconfigure(self._bot_dot_id, fill=color)
+        except Exception:
+            pass
+
+    def _reset_bot(self) -> None:
+        bot = getattr(self, "_bot", None)
+        try:
+            if bot:
+                bot.stop()
+        except Exception:
+            pass
+        self._bot = None
+
+    def _startup_flow(self) -> None:
+        """进程启动后自动弹扫码窗口；不用等到开播。"""
+        if StartupSession is None:
+            self._set_bot_state("机器人：启动登录模块不可用", RED)
+            return
+        if self._startup_thread is not None and self._startup_thread.is_alive():
+            return
+        self._startup_cancel = threading.Event()
+        self._bot_allowed = False
+        self._set_bot_state("机器人：正在打开扫码窗口…", GOLD)
+        self.cookie_hint_var.set("正在打开扫码窗口…")
+        try:
+            self.login_btn.configure(state="disabled", text="扫码中…")
+            self.reverify_btn.configure(state="disabled")
+        except Exception:
+            pass
+        self._startup_thread = threading.Thread(
+            target=self._startup_worker, args=(False,), name="startup-login", daemon=True
+        )
+        self._startup_thread.start()
+
+    def _rescan(self) -> None:
+        if self._startup_thread is not None and self._startup_thread.is_alive():
+            return
+        self._startup_cancel = threading.Event()
+        self._bot_allowed = False
+        self._reset_bot()
+        self._set_bot_state("机器人：正在重新打开扫码窗口…", GOLD)
+        try:
+            self.login_btn.configure(state="disabled", text="扫码中…")
+            self.reverify_btn.configure(state="disabled")
+        except Exception:
+            pass
+        self._startup_thread = threading.Thread(
+            target=self._startup_worker, args=(True,), name="startup-login", daemon=True
+        )
+        self._startup_thread.start()
+
+    def _startup_worker(self, force: bool = False) -> None:
+        old = self.session
+        if force and old is not None:
+            try:
+                old.close()
+            except Exception:
+                pass
+            self.session = None
+        session = StartupSession(
+            app_dir(),
+            log=lambda msg: self._emit({"kind": "startup_log", "text": msg}),
+            cancel_event=self._startup_cancel,
+        )
+        self.session = session
+        try:
+            session.login(
+                wait=300.0,
+                status_cb=lambda text: self._emit({"kind": "startup_status", "text": text}),
+            )
+            self._emit(
+                {
+                    "kind": "startup_login_done",
+                    "cookie": session.cookie,
+                    "account": session.account,
+                }
+            )
+            result = session.verify(
+                status_cb=lambda text: self._emit({"kind": "startup_status", "text": text}),
+            )
+            event = {"kind": "startup_verify"}
+            event.update(result)
+            self._emit(event)
+        except StartupError as exc:
+            if self._startup_cancel.is_set():
+                return
+            self._emit({"kind": "startup_error", "text": str(exc)})
+        except Exception as exc:  # noqa: BLE001
+            if self._startup_cancel.is_set():
+                return
+            self._emit({"kind": "startup_error", "text": f"启动登录异常：{exc}"})
+
+    def _reverify(self) -> None:
+        session = self.session
+        if session is None or not session.running:
+            self._rescan()
+            return
+        if self._verify_job is not None and self._verify_job.is_alive():
+            return
+        try:
+            self.reverify_btn.configure(state="disabled")
+        except Exception:
+            pass
+        self._set_bot_state("机器人：正在重新核验发送…", GOLD)
+        self._verify_job = threading.Thread(
+            target=self._reverify_worker, name="startup-verify", daemon=True
+        )
+        self._verify_job.start()
+
+    def _reverify_worker(self) -> None:
+        try:
+            result = self.session.verify(
+                status_cb=lambda text: self._emit({"kind": "startup_status", "text": text}),
+            )
+            event = {"kind": "startup_verify"}
+            event.update(result)
+            self._emit(event)
+        except Exception as exc:  # noqa: BLE001
+            self._emit(
+                {
+                    "kind": "startup_verify",
+                    "ok": False,
+                    "room": "",
+                    "text": "",
+                    "tried": 0,
+                    "reason": str(exc),
+                }
+            )
+
+    def _handle_startup_event(self, event: dict) -> None:
+        kind = event.get("kind")
+        if kind == "startup_log":
+            try:
+                print("[startup] " + str(event.get("text") or ""), file=sys.stderr, flush=True)
+            except Exception:
+                pass
+            return
+        if kind == "startup_status":
+            text = str(event.get("text") or "")
+            self.cookie_hint_var.set(text)
+            short = text
+            if "打开扫码窗口" in text:
+                short = "正在打开扫码窗口…"
+            elif "二维码还在加载" in text:
+                short = "二维码加载中，请稍候…"
+            elif "扫码" in text:
+                short = "等待扫码登录…"
+            elif "清理" in text:
+                short = "正在清理登录状态…"
+            elif "读取账号" in text:
+                short = "正在读取账号信息…"
+            elif "发送测试通过" in text:
+                short = "核验通过"
+            elif "测试第" in text or "发送测试" in text:
+                short = "正在测试能否发弹幕…"
+            self._set_bot_state("机器人：" + short, GOLD)
+            return
+        if kind == "startup_login_done":
+            cookie = str(event.get("cookie") or "")
+            self.cookie_var.set(cookie)
+            self._refresh_cookie_status()
+            account = event.get("account") or {}
+            name = str(account.get("name") or "")
+            self.login_btn.configure(state="normal", text="重新扫码")
+            self._set_bot_state(
+                "机器人：已登录" + (f"（{name}）" if name else "") + "，正在核验发送…", GOLD
+            )
+            self.hint_var.set("扫码成功 · 正在测试能否发出弹幕…")
+            self._toast("扫码成功 · 正在测试能否发弹幕…")
+            self._auto_connect_remembered()
+            return
+        if kind == "startup_verify":
+            ok = bool(event.get("ok"))
+            if ok:
+                self._bot_allowed = True
+                self._reset_bot()
+                self._set_bot_state("机器人：已启用（发送核验通过）", GREEN)
+                self.reverify_btn.configure(state="normal")
+                self.hint_var.set("发送核验通过 · 房管机器人已启用")
+                self.cookie_hint_var.set("发送核验通过")
+                self._set_status("已就绪", GREEN)
+                self._toast("发送核验通过 · 房管机器人已启用")
+            else:
+                self._bot_allowed = False
+                self._reset_bot()
+                reason = str(event.get("reason") or "发送测试失败")
+                self._set_bot_state("机器人：本次未启用（发送核验失败）", RED)
+                self.reverify_btn.configure(state="normal")
+                self.cookie_hint_var.set(f"发送核验失败：{reason}")
+                self.hint_var.set("发送核验失败 · 只运行采集/礼物，可点「重新核验」再试")
+                self._set_status("机器人未启用", RED)
+                self._toast("发送核验失败 · 机器人已关闭，采集照常", RED)
+            self.login_btn.configure(state="normal", text="重新扫码")
+            return
+        if kind == "startup_error":
+            self._bot_allowed = False
+            self._reset_bot()
+            text = str(event.get("text") or "启动登录失败")
+            self.cookie_hint_var.set(text)
+            self.hint_var.set(text + " · 可点「重新扫码」再试")
+            self._set_bot_state("机器人：未启用（启动登录失败）", RED)
+            self._set_status("未登录", RED)
+            try:
+                self.login_btn.configure(state="normal", text="重新扫码")
+                self.reverify_btn.configure(
+                    state="normal" if self.session is not None else "disabled"
+                )
+            except Exception:
+                pass
+            return
+
+    def _auto_connect_remembered(self) -> None:
+        if self.client is not None:
+            return
+        raw = (self._load_settings().get("last_room") or "").strip()
+        if not raw:
+            # 第一次启动没有历史房间：不自动连默认示例房间，等用户粘贴自己的链接。
+            return
+        self.room_var.set(raw)
+        try:
+            self.connect()
+        except Exception as exc:  # noqa: BLE001
+            print(f"[startup] 自动连接失败：{exc}", file=sys.stderr)
+
+    def _login_douyin(self):
+        """按钮语义已改为「重新扫码」：走完整的启动登录 + 发送核验流程。"""
+        self._rescan()
 
     def _login_worker(self):
         profile = app_dir() / "login_profile"
@@ -2110,6 +2380,7 @@ class AuroraApp:
             messagebox.showerror("直播间", str(exc))
             return
 
+        self._remember_room(raw)
         self.disconnect()
         self._clear_feed()
         self.events = queue.Queue()
@@ -2148,6 +2419,8 @@ class AuroraApp:
     def on_close(self):
         if self.login_cancel is not None:
             self.login_cancel.set()
+        if self._startup_cancel is not None:
+            self._startup_cancel.set()
         try:
             if self.client is not None and self.total_events > 0:
                 self.export_site(open_browser=False, quiet=True)
@@ -2159,6 +2432,13 @@ class AuroraApp:
         if bot:
             try:
                 bot.stop()
+            except Exception:
+                pass
+        session = self.session
+        self.session = None
+        if session is not None:
+            try:
+                session.close()  # 结束本次启动的 Edge，不留后台进程
             except Exception:
                 pass
         self._stop_site_server()
@@ -2429,6 +2709,8 @@ class AuroraApp:
             try:
                 if event.get("kind") in ("login_status", "login_done", "login_error"):
                     self._handle_login_event(event)
+                elif str(event.get("kind") or "").startswith("startup_"):
+                    self._handle_startup_event(event)
                 else:
                     self._handle(event)
             except BaseException as exc:  # noqa: BLE001
@@ -2440,20 +2722,30 @@ class AuroraApp:
 
     # ------------------------------------------------------------ live bot
     def _bot_service(self):
+        # 只有启动阶段「发得出去」核验通过，才允许房管机器人工作。
+        if not getattr(self, "_bot_allowed", False):
+            return None
         if getattr(self, "_bot", None) is None:
             import os as _os
 
             _env = _os.environ.get("DANMAKU_BOT")
             if _env is None:
-                _enabled = _test_suffix() == "BotTest"
+                # 启动核验已经决定这次能不能用机器人；核验通过就默认启用。
+                _enabled = True
             else:
                 _enabled = _env != "0"
+            session = self.session
+            sender = session.browser if session is not None else None
             if (
                 not _enabled
                 or BotService is None
                 or "membership-test" in Path(sys.executable).name.lower()
+                or sender is None
+                or not sender.running
             ):
                 self._bot = False
+                if sender is not None and not sender.running:
+                    self._bot_allowed = False
             else:
                 try:
                     self._bot = BotService(
@@ -2462,6 +2754,7 @@ class AuroraApp:
                         status=self._bot_status,
                         seen=self._bot_seen_in_feed,
                         notify=self._bot_alert,
+                        sender=sender,
                     )
                 except Exception as exc:  # noqa: BLE001
                     print(f"[bot] 初始化失败：{exc}", file=sys.stderr)

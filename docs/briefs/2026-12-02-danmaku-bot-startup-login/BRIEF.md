@@ -17,14 +17,14 @@
 
 ## 验收标准
 
-- [ ] 源码可跑：`python aurora_gui.py` 启动后主窗口立即出现，无需先填房间号。
-- [ ] 启动即弹码：每次启动都会打开 Edge 登录窗并显示抖音二维码（强制清掉旧登录态，不复用）。
+- [x] 源码可跑：`python aurora_gui.py` 启动后主窗口立即出现，无需先填房间号。
+- [x] 启动即弹码：每次启动都会打开 Edge 登录窗并显示抖音二维码（强制清掉旧登录态，不复用）。
 - [ ] 扫码成功：手机扫码后界面显示「已登录：<昵称>」，并把登录 Cookie 写入 `cookie.txt` 供采集使用。
 - [ ] 未开播核验：登录成功后自动找一个正在直播的公共房间，发送一条 `弹幕助手已就绪 HH:MM:SS`，以服务端返回 `msg_id` 判定成功；界面明确显示「发送核验：通过 / 失败（原因）」。
 - [ ] 失败可继续：核验失败时红色提示，**本次运行不启用房管指令机器人**，但采集、礼物统计、看板、导出网站等其余功能照常使用；界面上提供「重新核验」按钮供手动重试。
 - [ ] 记住房间：重启后自动读取上次房间，进入「等待开播（每 5 秒探测）」，开播自动连接采集并让机器人就绪。
-- [ ] 退出清理：关闭程序时结束它启动的 Edge 进程，不留后台。
-- [ ] 打包：PyInstaller 单文件 `DouyinDanmaku.exe` 可双击运行，上述流程实机走通一次。
+- [x] 退出清理：关闭程序时结束它启动的 Edge 进程，不留后台。
+- [ ] 打包：PyInstaller 单文件 `DouyinDanmaku.exe` 可双击运行，上述流程实机走通一次。（当前 exe 已验证：启动、开窗、显示二维码、退出清理；真实扫码后的一段待补）
 - [ ] 回归：弹幕采集、礼物统计、导出网站、按日归档、`/new` `/update` `/查询` 指令均保留原行为。
 
 ## 决策记录
@@ -46,8 +46,8 @@
 
 - 扫码页面用 `https://www.douyin.com/` 首页，与直播间无关；登录成功判定用 passport `account/info` 返回 uid+昵称，辅以页面出现聊天输入框。
 - 每次启动删除 `login_profile/` 后重建，保证二维码必现；退出时结束本程序启动的 Edge。
-- 扫码等待不设硬超时（默认 30 分钟提示一次），期间可正常使用看板其余部分；未扫码不阻塞窗口操作。
-- 公共测试房间从 `https://live.douyin.com/` 首页抓取在播房间链接，最多尝试 5 个，挑有聊天输入框的；发送成功只认 `/webcast/room/chat/` 响应里的 `msg_id`。
+- 扫码等待 5 分钟（`login(wait=300)`），超时提示「本次不启用机器人」，可点「重新扫码」重来；期间看板其余部分可正常使用。
+- 公共测试房间用页面内 `fetch(/webcast/feed/)` 的 `share_url`（navigate 后 302 到真实房间），最多尝试 4 个，挑有聊天输入框的；发送成功只认 `/webcast/room/chat/` 响应里的 `msg_id`。
 - 测试弹幕每条都带秒级时间戳，确保文本唯一；只发一条，不重试轰炸。
 - 机器人仍保留 `DANMAKU_BOT=0` 关闭开关，默认开启。
 - 项目源码直接放在 `C:\Users\dsh\Documents\DSH-Project\Stream` 根目录。
@@ -68,3 +68,18 @@
 3. **发送核验**：登录后自动找在播公共房间发测试弹幕，按 msg_id 判定，结果回到界面。
 4. **接入主流程**：记住房间、自动等开播、开播后补测、退出清理 Edge、机器人复用同一登录态。
 5. **打包验证**：PyInstaller 单文件 exe，实机完整走一遍并留截图/日志。
+
+## 实施记录（2026-12-02 凌晨）
+
+- 新增 `startup_login.py`：`StartupSession.login()` 清 profile → 开 `https://www.douyin.com/` → 自动点开登录浮层（二维码约 8-10 秒渲染成 `data:image/png`，178×178）→ 轮询 passport 判定登录 → 写 `cookie.txt`；`verify()` 取在播房间 → 真发测试弹幕 → 返回 `{ok, room, text, tried, reason}`。
+- 公共房间来源修正：`https://live.douyin.com/` 首页 SSR/DOM 都没有房间链接（`a[href^="/数字"]` 为 0）；改用页面内 `fetch` `/webcast/feed/`（不带 a_bogus 也 200），每项取 `share_url`，`navigate(share_url)` 会 302 到 `https://live.douyin.com/{web_rid}`，从 `location.href` 拿真实房间地址。`owner.web_rid` 在该接口里为空，不能直接用。
+- 聊天框判定沿用 `BrowserSender._editor_count()`：`[contenteditable="true"]` 且 class 含 `editor-kit`/`zone-container`。未登录的公共房间只有「加入聊天」按钮，`editors=0`，属预期（此时核验必然失败，只会发生在扫码没成功的情况）。
+- `browser_sender.py` 新增 `open/navigate/account_info/cookie_header`；`bot_service.py` 支持注入共享 `BrowserSender`，机器人发送前会 `navigate` 到自己的房间，房间没开播时报「本直播间里没有聊天输入框，可能还没开播」而不是崩掉。
+- `aurora_gui.py`：启动 700ms 后自动跑扫码+核验；侧栏新增「机器人：…」状态行与「重新核验」按钮，原「登录抖音」按钮改为「重新扫码」；核验失败只关机器人，采集/礼物/看板/导出照常；`settings.json` 记 `last_room`，扫码成功后自动连接并等开播。
+- 已实测：`python -m py_compile` 全过；GUI 冒烟测试（未扫码）能走完「清理→开窗→等扫码」，关闭后无残留 msedge；游客态 `verify()` 能取到房间、跳转、判定无聊天框并返回 `ok=False`。
+- 真实包（`dist\DouyinDanmaku.exe`，48,984,881 B，2026-12-02 04:48，PyInstaller 6.22.3）实机：启动 30 秒内自动拉起 Edge、登录浮层和二维码均出现，GUI 底部提示「二维码已显示，请用抖音 App 扫码登录…」，侧栏「机器人：等待扫码登录...」；关闭后 app 与 msedge（login_profile）均归零。
+- 窗口焦点修复：从后台进程启动 Edge 时 `SetForegroundWindow` 会被 Windows 静默拒绝，二维码窗停在别的程序后面。`_focus_window()` 改为 `AllowSetForegroundWindow(ASFW_ANY)` + `AttachThreadInput` + 短暂 `HWND_TOPMOST` 脉冲 + `GetForegroundWindow` 校验（3 次重试），实测从 PowerShell 后台启动也能置顶。
+- 登录浮层点击修复：DOM `.click()` 不稳定（有时 no-op）。改为 JS 取右上角「登录」节点坐标，再用 CDP `Input.dispatchMouseEvent` 发真实 mousePressed/mouseReleased；点击后 6 秒内轮询浮层是否出现。连续点击会把浮层关掉，所以浮层一旦打开就停止点击，并有 6 秒冷却。
+- 二维码渲染较慢（本机实测 20–60 秒；先显示抖音 logo，再变成 `data:image/png` 178×178）。浮层已打开时**不再重载页面**，避免刷掉用户正在扫的码；只有「点了 3 次、45 秒还没浮层」才重载。等待期间状态文案：`二维码还在加载，请稍候…` → `二维码已显示，请用抖音 App 扫码登录…`。
+- 扫码窗口被手动关闭：`BrowserSender.alive()` 探活失败，立即报「扫码窗口已关闭，本次不启用机器人」，不会干等 5 分钟。
+- 待用户配合：真实手机扫码 → 真实发送核验 → exe 实机走通；以及扫码后 `/new` `/update` `/查询` 在真实直播间的回归。

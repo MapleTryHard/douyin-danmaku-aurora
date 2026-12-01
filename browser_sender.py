@@ -35,28 +35,70 @@ LAUNCH_FLAGS = [
 
 
 def _focus_window(pid: int) -> None:
-    """把机器人浏览器拉到前台，方便扫码。"""
+    """把机器人浏览器拉到前台，方便扫码。
+
+    Windows 默认禁止后台进程「抢焦点」，而扫码窗口正是后台启动的 Edge：
+    只调 SetForegroundWindow 经常静默失败，窗口停在别的程序后面。这里用
+    AllowSetForegroundWindow(ASFW_ANY) + AttachThreadInput + 短暂 TOPMOST
+    三重手段强制置顶，并校验 GetForegroundWindow 是否真的成功。
+    """
     try:
         import ctypes
+        from ctypes import wintypes
 
         user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
         found: list[int] = []
 
-        @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+        @ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
         def _enum(hwnd, _lparam):
             if not user32.IsWindowVisible(hwnd):
                 return True
-            owner = ctypes.c_ulong()
+            owner = wintypes.DWORD()
             user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
             if owner.value == pid:
                 found.append(hwnd)
             return True
 
         user32.EnumWindows(_enum, 0)
-        for hwnd in found:
-            user32.ShowWindow(hwnd, 9)  # SW_RESTORE
-            user32.SetForegroundWindow(hwnd)
-    except Exception:
+        if not found:
+            return
+        try:
+            user32.AllowSetForegroundWindow(-1)  # ASFW_ANY
+        except Exception:  # noqa: BLE001
+            pass
+
+        SW_RESTORE = 9
+        HWND_TOPMOST = -1
+        HWND_NOTOPMOST = -2
+        SWP_NOSIZE = 0x0001
+        SWP_NOMOVE = 0x0002
+        SWP_SHOWWINDOW = 0x0040
+        flags = SWP_NOSIZE | SWP_NOMOVE | SWP_SHOWWINDOW
+
+        for _attempt in range(3):
+            for hwnd in found:
+                user32.ShowWindow(hwnd, SW_RESTORE)
+                user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags)
+                user32.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags)
+
+                foreground = user32.GetForegroundWindow()
+                fg_tid = user32.GetWindowThreadProcessId(foreground, None) if foreground else 0
+                cur_tid = kernel32.GetCurrentThreadId()
+                attached = False
+                if fg_tid and fg_tid != cur_tid:
+                    attached = bool(user32.AttachThreadInput(cur_tid, fg_tid, True))
+                try:
+                    user32.BringWindowToTop(hwnd)
+                    user32.SetForegroundWindow(hwnd)
+                    user32.SetActiveWindow(hwnd)
+                finally:
+                    if attached:
+                        user32.AttachThreadInput(cur_tid, fg_tid, False)
+            if user32.GetForegroundWindow() in found:
+                return
+            time.sleep(0.5)
+    except Exception:  # noqa: BLE001
         pass
 
 
@@ -201,6 +243,84 @@ class BrowserSender:
         self.cdp.call("Runtime.enable", {}, timeout=10)
         self.cdp.call("Page.enable", {}, timeout=10)
 
+    # ------------------------------------------------------------- navigation
+    def open(self, url: str, ready_timeout: float = 25.0) -> None:
+        """Launch a fresh Edge window on ``url`` and attach to it.
+
+        Unlike :meth:`start` this never re-attaches to an older browser: the
+        startup login wants a guaranteed-clean profile.
+        """
+        self.room_url = url
+        self._launch()
+        self._attach()
+        deadline = time.time() + ready_timeout
+        while time.time() < deadline:
+            try:
+                if self._value("document.readyState", timeout=5) in ("interactive", "complete"):
+                    break
+            except Exception:  # noqa: BLE001
+                pass
+            time.sleep(0.3)
+        _focus_window(self.proc.pid) if self.proc is not None else None
+
+    def alive(self) -> bool:
+        """Cheap liveness probe: the page still answers CDP evaluations."""
+        if self.cdp is None:
+            return False
+        try:
+            return self._value("1+1", timeout=5) == "2"
+        except Exception:  # noqa: BLE001
+            return False
+
+    def navigate(self, url: str, wait_editor: float = 0.0) -> bool:
+        """Navigate the page; optionally wait for the live chat editor to mount."""
+        if self.cdp is None:
+            raise BotNeedsLogin("浏览器尚未启动")
+        self.cdp.call("Page.navigate", {"url": url}, timeout=12)
+        self.room_url = url
+        deadline = time.time() + 25
+        while time.time() < deadline:
+            time.sleep(0.4)
+            try:
+                if self._value("document.readyState", timeout=5) in ("interactive", "complete"):
+                    break
+            except Exception:  # noqa: BLE001
+                pass
+        if wait_editor > 0:
+            return self._wait_chat_ready(wait_editor)
+        return True
+
+    def account_info(self) -> dict:
+        """Nickname / uid of the account logged into this browser."""
+        if self.cdp is None:
+            return {"name": "", "uid": 0}
+        expr = (
+            "(async () => { try {"
+            " const r = await fetch('https://www.douyin.com/passport/account/info/v2/?aid=6383',"
+            " {credentials: 'include'});"
+            " const j = await r.json(); const d = j.data || {};"
+            " return JSON.stringify({name: d.name || '', uid: d.user_id || 0});"
+            " } catch (e) { return JSON.stringify({name: '', uid: 0}); } })()"
+        )
+        try:
+            res = self.cdp.call(
+                "Runtime.evaluate",
+                {"expression": expr, "awaitPromise": True, "returnByValue": True},
+                timeout=20,
+            )
+            return json.loads((res.get("result", {}) or {}).get("value") or "{}")
+        except Exception:  # noqa: BLE001
+            return {"name": "", "uid": 0}
+
+    def cookie_header(self) -> str:
+        """Cookie header for www.douyin.com / live.douyin.com sessions."""
+        if self.cdp is None:
+            return ""
+        try:
+            return bl._cookie_header(bl._read_cookies(self.cdp))
+        except Exception:  # noqa: BLE001
+            return ""
+
     # ------------------------------------------------------------------ login
     def _editor_count(self) -> int:
         """Count only the live chat editor (class contains editor-kit/zone-container)."""
@@ -261,25 +381,80 @@ class BrowserSender:
     LOGIN_JS = """(() => {
       const t = document.body ? (document.body.innerText || '') : '';
       if (t.includes('扫码登录') || t.includes('验证码登录')) return 'already';
-      const nodes = [...document.querySelectorAll('button, div, span, a')];
-      const hit = nodes.find(n => n.offsetParent !== null && (n.innerText || '').trim() === '登录');
+      const nodes = [...document.querySelectorAll('button, div, span, a')].filter(n => n.offsetParent !== null);
+      const cands = nodes.filter(n => (n.innerText || '').trim() === '登录' && n.getBoundingClientRect().width > 20);
+      // 优先页面右上角那个（right/top 最大），避免点到卡片里同名的“登录”文字。
+      cands.sort((a, b) => {
+        const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
+        return (rb.right - ra.right) || (ra.top - rb.top);
+      });
+      const hit = cands[0];
       if (!hit) return 'notfound';
-      hit.click();
-      return 'clicked';
+      const r = hit.getBoundingClientRect();
+      return JSON.stringify({x: r.left + r.width / 2, y: r.top + r.height / 2,
+                             tag: hit.tagName, cls: (hit.className || '').toString().slice(0, 40)});
+    })()"""
+
+    MODAL_MARK_JS = """(() => {
+      const t = document.body ? (document.body.innerText || '') : '';
+      if (t.includes('扫码登录') || t.includes('验证码登录')) return '1';
+      for (const im of document.querySelectorAll('img')) {
+        const s = im.src || '';
+        const r = im.getBoundingClientRect();
+        if (s.startsWith('data:image') && r.width >= 120 && r.height >= 120) return '1';
+      }
+      return '0';
     })()"""
 
     def _open_login_modal(self) -> str:
+        """Point the real mouse at the top-right 登录 button (JS .click often no-ops)."""
         if self.cdp is None:
             return "nocdp"
         try:
-            res = self.cdp.call(
-                "Runtime.evaluate",
-                {"expression": self.LOGIN_JS, "returnByValue": True},
-                timeout=8,
-            )
+            raw = self._value(self.LOGIN_JS)
         except Exception:  # noqa: BLE001
             return "error"
-        return str((res.get("result", {}) or {}).get("value") or "")
+        if raw in ("already", "notfound"):
+            return raw
+        try:
+            info = json.loads(raw)
+            x, y = float(info["x"]), float(info["y"])
+        except Exception:  # noqa: BLE001
+            return "error"
+        try:
+            for kind, buttons in (("mousePressed", 1), ("mouseReleased", 0)):
+                self.cdp.call(
+                    "Input.dispatchMouseEvent",
+                    {
+                        "type": kind,
+                        "x": x,
+                        "y": y,
+                        "button": "left",
+                        "buttons": buttons,
+                        "clickCount": 1,
+                    },
+                    timeout=8,
+                )
+            # 抖音的登录浮层是异步挂载的，实测点击后要 3–6 秒才出现。
+            deadline = time.time() + 6.0
+            while time.time() < deadline:
+                time.sleep(0.5)
+                if self._value(self.MODAL_MARK_JS) == "1":
+                    return "clicked"
+            # 兜底：直接对同一个节点调用 DOM click()。
+            self._value(
+                """(() => {
+                  const nodes = [...document.querySelectorAll('button, div, span, a')].filter(n => n.offsetParent !== null);
+                  const cands = nodes.filter(n => (n.innerText || '').trim() === '登录' && n.getBoundingClientRect().width > 20);
+                  cands.sort((a, b) => b.getBoundingClientRect().right - a.getBoundingClientRect().right);
+                  if (cands[0]) cands[0].click();
+                  return 'ok';
+                })()"""
+            )
+            time.sleep(1.0)
+            return "clicked" if self._value(self.MODAL_MARK_JS) == "1" else "noop"
+        except Exception:  # noqa: BLE001
+            return "error"
 
     def _window_id(self) -> int | None:
         if self.cdp is None:

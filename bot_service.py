@@ -22,6 +22,7 @@ class BotService:
         status: Optional[Callable[[str], None]] = None,
         seen: Optional[Callable[[str], bool]] = None,
         notify: Optional[Callable[[str], None]] = None,
+        sender: Optional[BrowserSender] = None,
     ):
         self.app_dir = Path(app_dir)
         self.log = log or (lambda _m: None)
@@ -29,7 +30,9 @@ class BotService:
         self.seen = seen or (lambda _t: True)
         self.notify = notify or (lambda _m: None)
         self.engine = BotEngine(self.app_dir / "bot_state.json")
-        self.sender = BrowserSender(self.app_dir / "login_profile", log=self.log)
+        # 启动流程核验过的那只浏览器可以直接借给机器人用；没有就自己开一只。
+        self._owns_sender = sender is None
+        self.sender = sender or BrowserSender(self.app_dir / "login_profile", log=self.log)
         self.queue: "queue.Queue[tuple[str, str]]" = queue.Queue()
         self._room = ""
         self._worker: Optional[threading.Thread] = None
@@ -49,7 +52,9 @@ class BotService:
     def set_room(self, room_url: str) -> None:
         if room_url:
             self._room = room_url
-            self.sender.set_room(room_url)
+            if self._owns_sender:
+                # 自己拉起的浏览器：启动地址就是目标房间。
+                self.sender.set_room(room_url)
 
     def feed(self, nickname: str, content: str, is_admin: bool, msg_id: str = "") -> None:
         reply = self.engine.handle(nickname, content, is_admin, msg_id)
@@ -90,6 +95,9 @@ class BotService:
 
     def stop(self) -> None:
         self._stop.set()
+        if not self._owns_sender:
+            # 共用启动核验的浏览器：生命周期归 GUI，不在这里关。
+            return
         try:
             self.sender.stop()
         except Exception:
@@ -103,10 +111,19 @@ class BotService:
         self._worker.start()
 
     def _ensure_sender(self) -> None:
-        if self.sender.running:
-            return
         if not self._room:
             raise BotNeedsLogin("还没有连接直播间")
+        if self.sender.running:
+            # 启动核验停在随机直播间，真正发指令前要切回自己的房间。
+            if self.sender.room_url != self._room:
+                self.status("机器人：正在切换到本直播间…")
+                if not self.sender.navigate(self._room, wait_editor=20):
+                    raise BotNeedsLogin("本直播间里没有聊天输入框，可能还没开播")
+            elif self.sender._editor_count() <= 0:
+                raise BotNeedsLogin("本直播间里没有聊天输入框，可能还没开播")
+            return
+        if not self._owns_sender:
+            raise BotNeedsLogin("启动核验用的浏览器已经关闭，本次不再启用机器人")
         self.status("机器人：正在启动浏览器…")
         self.sender.start(
             wait_login=900.0,
@@ -172,18 +189,20 @@ class BotService:
                 except BotNeedsLogin as exc:
                     self.log(f"[bot] 需要登录（第 {attempt} 次）：{exc}")
                     self.status("机器人：需要扫码登录抖音")
-                    try:
-                        self.sender.stop()
-                    except Exception:
-                        pass
+                    if self._owns_sender:
+                        try:
+                            self.sender.stop()
+                        except Exception:
+                            pass
                     time.sleep(20)
                     continue
                 except Exception as exc:  # noqa: BLE001
                     self.log(f"[bot] 发送异常（第 {attempt} 次）：{exc}")
-                    try:
-                        self.sender.stop()
-                    except Exception:
-                        pass
+                    if self._owns_sender:
+                        try:
+                            self.sender.stop()
+                        except Exception:
+                            pass
                     time.sleep(3)
                     continue
 
