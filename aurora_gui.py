@@ -2785,6 +2785,10 @@ class AuroraApp:
                     self._bot_allowed = False
             else:
                 try:
+                    _bot_uid = int((getattr(session, "account", None) or {}).get("uid") or 0)
+                except (TypeError, ValueError):
+                    _bot_uid = 0
+                try:
                     self._bot = BotService(
                         app_dir(),
                         log=self._bot_log,
@@ -2792,6 +2796,7 @@ class AuroraApp:
                         seen=self._bot_seen_in_feed,
                         notify=self._bot_alert,
                         sender=sender,
+                        self_uid=_bot_uid,
                     )
                 except Exception as exc:  # noqa: BLE001
                     print(f"[bot] 初始化失败：{exc}", file=sys.stderr)
@@ -2860,11 +2865,16 @@ class AuroraApp:
                 room = "https://live.douyin.com/" + room
             if room:
                 service.set_room(room)
+            try:
+                _uid = int(event.get("user_id") or 0)
+            except (TypeError, ValueError):
+                _uid = 0
             service.feed(
                 str(event.get("nickname") or ""),
                 str(event.get("content") or ""),
                 bool(is_admin),
                 str(event.get("msg_id") or ""),
+                _uid,
             )
         except BaseException as exc:  # noqa: BLE001
             print(f"[bot] feed 异常：{exc!r}", file=sys.stderr)

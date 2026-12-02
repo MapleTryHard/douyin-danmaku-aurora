@@ -23,6 +23,7 @@ class BotService:
         seen: Optional[Callable[[str], bool]] = None,
         notify: Optional[Callable[[str], None]] = None,
         sender: Optional[BrowserSender] = None,
+        self_uid: int = 0,
     ):
         self.app_dir = Path(app_dir)
         self.log = log or (lambda _m: None)
@@ -30,6 +31,8 @@ class BotService:
         self.seen = seen or (lambda _t: True)
         self.notify = notify or (lambda _m: None)
         self.engine = BotEngine(self.app_dir / "bot_state.json")
+        # 机器人登录的这个账号视为房管号：它自己发的 /new、/update 直接放行。
+        self.self_uid = int(self_uid or 0)
         # 启动流程核验过的那只浏览器可以直接借给机器人用；没有就自己开一只。
         self._owns_sender = sender is None
         self.sender = sender or BrowserSender(self.app_dir / "login_profile", log=self.log)
@@ -56,7 +59,21 @@ class BotService:
                 # 自己拉起的浏览器：启动地址就是目标房间。
                 self.sender.set_room(room_url)
 
-    def feed(self, nickname: str, content: str, is_admin: bool, msg_id: str = "") -> None:
+    def feed(
+        self,
+        nickname: str,
+        content: str,
+        is_admin: bool,
+        msg_id: str = "",
+        user_id: int = 0,
+    ) -> None:
+        # 登录的机器人账号本身就是房管号（不用真房管徽章）。
+        if not is_admin and self.self_uid:
+            try:
+                if int(user_id or 0) == self.self_uid:
+                    is_admin = True
+            except (TypeError, ValueError):
+                pass
         reply = self.engine.handle(nickname, content, is_admin, msg_id)
         if not reply:
             return
