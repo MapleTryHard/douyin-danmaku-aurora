@@ -27,7 +27,16 @@ LAUNCH_FLAGS = [
     "--no-default-browser-check",
     "--disable-backgrounding-occluded-windows",
     "--disable-renderer-backgrounding",
-    "--disable-features=CalculateNativeWinOcclusion",
+    # 内存瘦身：抖音直播页默认会开 10 个进程、占用约 1 GB。
+    # 关 GPU 进程、把渲染进程限制到 2 个、V8 堆限 256 MB，
+    # 并关掉媒体路由/优化提示/扩展/后台服务，实测同页面降到约 380 MB。
+    "--disable-features=CalculateNativeWinOcclusion,MediaRouter,OptimizationHints",
+    "--disable-gpu",
+    "--renderer-process-limit=2",
+    "--js-flags=--max-old-space-size=256",
+    "--disable-background-networking",
+    "--disable-extensions",
+    "--disable-component-update",
     "--remote-allow-origins=*",
     "--mute-audio",
     "--autoplay-policy=no-user-gesture-required",
