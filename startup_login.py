@@ -320,6 +320,13 @@ class StartupSession:
 
         name = (self.account or {}).get("name") or "未知账号"
         status(f"已登录：{name}")
+        # 登录完成就不再需要人看这个窗口了：发送核验会自己挑房间、发测试弹幕，
+        # 全程在屏幕外做，避免用户看到一个自动跳来跳去的浏览器。
+        try:
+            self.browser.hide_window()
+            self.log("[startup] 登录完成，浏览器窗口已移到屏幕外")
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"[startup] 移出屏幕失败：{exc}")
         return self.cookie
 
     # --------------------------------------------------------------- verify
